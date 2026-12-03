@@ -59,7 +59,9 @@ constexpr size_t kMaxQueueBytes = 16 * 1024 * 1024;
 constexpr size_t kMinPackets = 32;
 constexpr size_t kFrameQueueCap = 3;
 constexpr double kSeekStep = 5.0;
-constexpr float kVolumeStep = 0.05f;
+constexpr int kVolumeStepPct = 1;     // ↑↓・ホイール 1 回で変える音量（%）
+constexpr double kVolumeOsdSec = 2.0;  // 音量を変えてから、画面右上の音量表示を出しておく時間
+constexpr double kVolumeOsdFadeSec = 0.3;  // そのうち最後に薄くしていく時間
 constexpr double kBarVisibleSec = 1.5;
 constexpr double kCursorHideSec = 2.0;
 // シークバーの寸法（ウィンドウ座標の px。高 DPI では描画時に拡大する）
@@ -2009,8 +2011,8 @@ double drag_time(const Player& p, const Drag& d) {
     return p.start_sec + std::min((double)std::lround(d.frac * p.duration), p.duration);
 }
 
-// 時刻表示用の 5x7 ドットの数字フォント（'0'〜'9' と ':'）。各行の下位 5 ビットが左から右の点。
-// 表示するのは数字とコロンだけなので、フォントライブラリを足さずに済ませる
+// 時刻・音量表示用の 5x7 ドットのフォント（'0'〜'9' と ':'）。各行の下位 5 ビットが左から右の点。
+// 表示するのは数字と記号だけなので、フォントライブラリを足さずに済ませる
 constexpr uint8_t kGlyphs[11][7] = {
     {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
     {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
@@ -2110,7 +2112,38 @@ void fill_bottom_shade(Gpu& g, int ow, int oh, int height) {
     push_tri(g, tl, br, bl);
 }
 
-void render(View& v, Player& p, bool show_bar, const Drag& drag, bool bar_hover) {
+// 画面右上の音量表示。alpha は 0〜1（消える直前に薄くするため）
+void draw_volume_osd(Gpu& g, int ow, int oh, double scale, int pct, float alpha) {
+    auto fade = [&](Rgba c) { return Rgba{c.r, c.g, c.b, (Uint8)std::lround(c.a * alpha)}; };
+    // 全画面でも小さくなりすぎないよう、描画先の高さに合わせて大きくする
+    const int px = std::max((int)std::lround(5 * scale), (int)std::lround(oh / 100.0));
+    const std::string label = std::to_string(pct);
+    const float text_h = (float)(kGlyphH * px);
+    const float icon_w = text_h * 0.75f;
+    const float gap = px * 2.0f;
+    const float pad_x = px * 3.0f, pad_y = px * 2.0f;
+    const float box_w = pad_x * 2 + icon_w + gap + text_width(label, px);
+    const float box_h = pad_y * 2 + text_h;
+    const float margin = px * 4.0f;
+    const float bx = ow - margin - box_w, by = margin;
+    fill_round_rect_smooth(g, bx, by, box_w, box_h, box_h * 0.25f, fade({0, 0, 0, 160}));
+
+    // スピーカーの形（四角の本体と台形の開口部）
+    const Rgba white = fade({255, 255, 255, 255});
+    const float ix = bx + pad_x, cy = by + box_h * 0.5f;
+    const float body_w = icon_w * 0.35f, body_h = text_h * 0.38f;
+    fill_rect(g, ix, cy - body_h * 0.5f, body_w, body_h, white);
+    const UiVertex a{ix + body_w, cy - body_h * 0.5f, white.r, white.g, white.b, white.a};
+    const UiVertex b{ix + icon_w, cy - text_h * 0.5f, white.r, white.g, white.b, white.a};
+    const UiVertex c{ix + icon_w, cy + text_h * 0.5f, white.r, white.g, white.b, white.a};
+    const UiVertex d{ix + body_w, cy + body_h * 0.5f, white.r, white.g, white.b, white.a};
+    push_tri(g, a, b, c);
+    push_tri(g, a, c, d);
+
+    draw_text(g, (int)std::lround(ix + icon_w + gap), (int)std::lround(by + pad_y), px, label, white);
+}
+
+void render(View& v, Player& p, bool show_bar, const Drag& drag, bool bar_hover, float osd_alpha) {
     int ow = 0, oh = 0;
     SDL_GL_GetDrawableSize(v.win, &ow, &oh);
     Gpu& g = v.gpu;
@@ -2189,6 +2222,12 @@ void render(View& v, Player& p, bool show_bar, const Drag& drag, bool bar_hover)
             draw_text(g, (int)std::lround(lx + pad_x), (int)std::lround(label_bottom - lh + pad_y), px, label,
                       {255, 255, 255, 255});
         }
+    }
+    if (osd_alpha > 0) {
+        int win_w = 0, win_h = 0;
+        SDL_GetWindowSize(v.win, &win_w, &win_h);
+        const double scale = win_w > 0 ? (double)ow / win_w : 1.0;
+        draw_volume_osd(g, ow, oh, scale, (int)std::lround(p.volume * 100), osd_alpha);
     }
     flush_ui(g);
     SDL_GL_SwapWindow(v.win);
@@ -2627,6 +2666,15 @@ int main(int argc, char** argv) {
     double last_mouse = -1e9;
     double last_pointer_input = now_sec();  // 移動・クリック・ホイールのいずれか
     double last_redraw = 0.0;
+    double volume_osd_until = 0.0;  // 音量表示を消す時刻
+    bool volume_osd_shown = false;
+    // 小数で足し引きすると誤差が溜まるので、% の整数で計算する
+    auto change_volume = [&](int delta_pct) {
+        int pct = std::clamp((int)std::lround(p.volume * 100) + delta_pct, 0, 100);
+        p.volume = pct / 100.0f;
+        volume_osd_until = now_sec() + kVolumeOsdSec;
+        redraw = true;
+    };
     std::string last_title;
     int step_pending = 0;          // 一時停止中に → で要求された、まだ出していないコマ送りの数
     bool stepped_forward = false;  // 一時停止中に映像だけ進めたか（音声とずれている）
@@ -2770,6 +2818,12 @@ int main(int argc, char** argv) {
         if (bar_visible != bar_was_visible) redraw = true;
         if (bar_visible && !paused && t - last_redraw > 0.2) redraw = true;
         bar_was_visible = bar_visible;
+        // 消えていく間は毎回描き直し、消えたときにも 1 回描き直す
+        const double osd_left = volume_osd_until - t;
+        const bool osd_visible = osd_left > 0;
+        if (osd_visible != volume_osd_shown || (osd_visible && osd_left < kVolumeOsdFadeSec)) redraw = true;
+        volume_osd_shown = osd_visible;
+        const float osd_alpha = osd_visible ? (float)std::min(1.0, osd_left / kVolumeOsdFadeSec) : 0.0f;
 
         // 全画面では映像の邪魔にならないよう、マウス操作が止まってしばらくしたら隠す。通常・最大化では常に出す
         bool want_cursor = !is_fullscreen(v.win) || t - last_pointer_input < kCursorHideSec;
@@ -2778,7 +2832,7 @@ int main(int argc, char** argv) {
             cursor_shown = want_cursor;
         }
         if (redraw) {
-            render(v, p, bar_visible, drag, bar_hover);
+            render(v, p, bar_visible, drag, bar_hover, osd_alpha);
             redraw = false;
             last_redraw = t;
         }
@@ -2834,8 +2888,8 @@ int main(int argc, char** argv) {
                     else seek_relative(p, kSeekStep);
                     break;
                 case SDLK_s: save_current_frame(); break;
-                case SDLK_UP: p.volume = std::min(1.0f, p.volume + kVolumeStep); break;
-                case SDLK_DOWN: p.volume = std::max(0.0f, p.volume - kVolumeStep); break;
+                case SDLK_UP: change_volume(kVolumeStepPct); break;
+                case SDLK_DOWN: change_volume(-kVolumeStepPct); break;
                 case SDLK_q: p.quit = true; break;
                 // 全画面を抜けるつもりで押し重ねても終了しないよう、Esc は全画面解除だけにする
                 case SDLK_ESCAPE:
@@ -2845,8 +2899,8 @@ int main(int argc, char** argv) {
                 }
                 break;
             case SDL_MOUSEWHEEL:
-                if (ev.wheel.y > 0) p.volume = std::min(1.0f, p.volume + kVolumeStep);
-                else if (ev.wheel.y < 0) p.volume = std::max(0.0f, p.volume - kVolumeStep);
+                if (ev.wheel.y > 0) change_volume(kVolumeStepPct);
+                else if (ev.wheel.y < 0) change_volume(-kVolumeStepPct);
                 break;
             case SDL_MOUSEMOTION: {
                 last_mouse = now_sec();
