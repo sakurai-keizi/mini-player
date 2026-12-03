@@ -2403,9 +2403,20 @@ int main(int argc, char** argv) {
     const std::filesystem::path state_file = state_file_path();
     const float saved_volume = load_volume(state_file, 1.0f);
     p.volume = saved_volume;
-    p.hw_future = std::async(std::launch::async, create_hw_device);
+    // CUDA の初期化と OpenGL コンテキストの作成は同じ GPU ドライバの初期化を取り合い、最初の表示を遅らせる。
+    // HW への切り替えは急がないので、OpenGL の準備が終わるまで待ってから作り始める。
+    // 映像スレッドは開始時に hw_future を確認するので、スレッド自体は先に起動しておく
+    std::promise<void> gpu_ready;
+    std::shared_future<void> gpu_ready_f = gpu_ready.get_future().share();
+    p.hw_future = std::async(std::launch::async, [gpu_ready_f] {
+        gpu_ready_f.wait();
+        return create_hw_device();
+    });
     std::future<Icon> icon_future = std::async(std::launch::async, decode_icon);
+    std::promise<bool> sdl_ready;  // SDL_Init が終わったか（値は成功したか）
+    std::future<bool> sdl_ready_f = sdl_ready.get_future();
     bool opened = false;
+    bool audio_opened = false;
     // SDL の初期化（ウィンドウ・GPU コンテキスト生成）とファイルのオープン・先読みデコードを並行させ、
     // 最初のフレームが出るまでの時間を縮める
     std::thread opener([&] {
@@ -2413,10 +2424,13 @@ int main(int argc, char** argv) {
         if (!opened) return;
         p.demux_th = std::thread(demux_thread, std::ref(p));
         if (p.vidx >= 0) p.video_th = std::thread(video_thread, std::ref(p));
+        // 音声デバイスを開くのも数十 ms かかるので、OpenGL の準備を待たずにここで開く（開くだけで鳴らさない）
+        if (p.audio_on && sdl_ready_f.get()) audio_opened = open_audio(p);
     });
 
     View v;
     bool sdl_ok = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) == 0;
+    sdl_ready.set_value(sdl_ok);
     if (sdl_ok) {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -2433,6 +2447,8 @@ int main(int argc, char** argv) {
     } else {
         std::fprintf(stderr, "SDL を初期化できません: %s\n", SDL_GetError());
     }
+    // 失敗した場合も知らせる。待たせたままだと終了時に hw_future の破棄で止まってしまう
+    gpu_ready.set_value();
     opener.join();
 
     if (!opened || !sdl_ok) {
@@ -2444,7 +2460,7 @@ int main(int argc, char** argv) {
     }
 
     if (p.audio_on) {
-        if (open_audio(p)) {
+        if (audio_opened) {
             SDL_PauseAudioDevice(p.adev, 0);
         } else {
             p.audio_on = false;
