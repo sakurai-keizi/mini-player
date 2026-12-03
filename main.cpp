@@ -2556,8 +2556,8 @@ int main(int argc, char** argv) {
         return create_hw_device();
     });
     std::future<Icon> icon_future = std::async(std::launch::async, decode_icon);
-    std::promise<bool> sdl_ready;  // SDL_Init が終わったか（値は成功したか）
-    std::future<bool> sdl_ready_f = sdl_ready.get_future();
+    std::promise<bool> audio_ready;  // SDL の音声の初期化が終わったか（値は使えるか）
+    std::future<bool> audio_ready_f = audio_ready.get_future();
     bool opened = false;
     bool audio_opened = false;
     // SDL の初期化（ウィンドウ・GPU コンテキスト生成）とファイルのオープン・先読みデコードを並行させ、
@@ -2568,12 +2568,18 @@ int main(int argc, char** argv) {
         p.demux_th = std::thread(demux_thread, std::ref(p));
         if (p.vidx >= 0) p.video_th = std::thread(video_thread, std::ref(p));
         // 音声デバイスを開くのも数十 ms かかるので、OpenGL の準備を待たずにここで開く（開くだけで鳴らさない）
-        if (p.audio_on && sdl_ready_f.get()) audio_opened = open_audio(p);
+        if (p.audio_on && audio_ready_f.get()) audio_opened = open_audio(p);
     });
 
     View v;
-    bool sdl_ok = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) == 0;
-    sdl_ready.set_value(sdl_ok);
+    bool sdl_ok = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) == 0;
+    // 音声は別に初期化する。まとめて初期化すると、音声ドライバが使えない環境で映像まで使えず起動できない
+    bool audio_sys = false;
+    if (sdl_ok) {
+        audio_sys = SDL_InitSubSystem(SDL_INIT_AUDIO) == 0;
+        if (!audio_sys) std::fprintf(stderr, "音声を初期化できません（音声なしで再生します）: %s\n", SDL_GetError());
+    }
+    audio_ready.set_value(audio_sys);
     if (sdl_ok) {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -2609,6 +2615,14 @@ int main(int argc, char** argv) {
             p.audio_on = false;
             p.aq.flush();
         }
+    }
+    if (p.vidx < 0 && !p.audio_on) {
+        std::fprintf(stderr, "音声を再生できないため、このファイルは再生できません\n");
+        shutdown_player(p);
+        destroy_gpu(v.gpu);
+        SDL_DestroyWindow(v.win);
+        SDL_Quit();
+        return 1;
     }
 
     // ファイラーなどでダブルクリックして起動したとき、クリックした場所に出す。
