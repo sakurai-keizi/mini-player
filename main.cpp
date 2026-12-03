@@ -322,6 +322,15 @@ struct Player {
     // シーク後、この時刻より前のフレームは表示・再生せずに捨てる
     std::atomic<double> drop_until{-INFINITY};
 
+    // 映像・音声をそれぞれ末尾まで出し切ったときの終了時刻と、そのシーク世代。
+    // 両方が終わったら時計をここで止める（止めないと経過時間で進み続け、末尾からの相対シークや時刻表示がずれる）。
+    // コンテナの duration は TS や mp3 では推定値のことがあり、それで止めると最後のフレームが出ないことがある
+    std::mutex end_m;
+    int video_end_serial = -1;
+    double video_end = NAN;
+    int audio_end_serial = -1;
+    double audio_end = NAN;
+
     // ここから下は音声コールバック専用の状態
     SDL_AudioDeviceID adev = 0;
     SDL_AudioSpec aspec{};
@@ -514,6 +523,27 @@ void request_seek(Player& p, double target) {
     p.seek_pending = true;
 }
 
+// end が NaN なら、終わったことだけを記録する（フレームが 1 枚も出なかった場合など）
+void mark_stream_end(Player& p, bool video, double end, int serial) {
+    std::lock_guard<std::mutex> lk(p.end_m);
+    (video ? p.video_end : p.audio_end) = end;
+    (video ? p.video_end_serial : p.audio_end_serial) = serial;
+}
+
+// 再生位置。末尾まで再生し終えたら、そこで止まった値を返す
+double media_clock(Player& p) {
+    double now = p.clock.get();
+    const int serial = p.serial;
+    std::lock_guard<std::mutex> lk(p.end_m);
+    const bool has_video = p.vidx >= 0, has_audio = p.audio_on;
+    if (has_video && p.video_end_serial != serial) return now;
+    if (has_audio && p.audio_end_serial != serial) return now;
+    double end = -INFINITY;
+    if (has_video && std::isfinite(p.video_end)) end = std::max(end, p.video_end);
+    if (has_audio && std::isfinite(p.audio_end)) end = std::max(end, p.audio_end);
+    return std::isfinite(end) ? std::min(now, end) : now;
+}
+
 void seek_relative(Player& p, double incr) {
     double base = NAN;
     {
@@ -521,7 +551,7 @@ void seek_relative(Player& p, double incr) {
         // 連打したとき、未処理のシーク先を起点にして送り幅を積み上げる
         if (p.seek_pending) base = p.seek_target;
     }
-    if (std::isnan(base)) base = p.clock.get();
+    if (std::isnan(base)) base = media_clock(p);
     request_seek(p, base + incr);
 }
 
@@ -687,6 +717,7 @@ void video_thread(Player& p) {
         return;
     }
     bool pushed = false;
+    double pushed_pts = NAN;  // この世代で最後に送ったフレームの時刻
     double held_pts = NAN;
     int dec_serial = -1;
     double drop_until = -INFINITY;
@@ -713,11 +744,16 @@ void video_thread(Player& p) {
             }
             if (!download_frame(fr, sw)) continue;
             pushed = true;
+            pushed_pts = pts;
             if (!p.fq.push(sw, pts, dec_serial)) return false;
         }
         if (r == AVERROR_EOF && at_stream_end && !pushed && held->buf[0]) {
             pushed = true;
+            pushed_pts = held_pts;
             if (download_frame(held, sw) && !p.fq.push(sw, held_pts, dec_serial)) return false;
+        }
+        if (r == AVERROR_EOF && at_stream_end) {
+            mark_stream_end(p, true, std::isnan(pushed_pts) ? NAN : pushed_pts + p.frame_dur, dec_serial);
         } else if (r != AVERROR(EAGAIN) && r != AVERROR_EOF) {
             std::fprintf(stderr, "映像デコードエラー: %s\n", av_err(r).c_str());
         }
@@ -758,6 +794,7 @@ void video_thread(Player& p) {
             drop_until = p.drop_until;
             last_pts = NAN;
             pushed = false;
+            pushed_pts = NAN;
             av_frame_unref(held);
         }
         int r = avcodec_send_packet(p.vdec, e.pkt);
@@ -826,6 +863,7 @@ bool audio_decode(Player& p) {
             if (ok) return true;
             continue;
         }
+        if (r == AVERROR_EOF && p.adec_serial == p.serial) mark_stream_end(p, false, p.audio_end_pts, p.adec_serial);
         if (r == AVERROR_EOF && p.vidx < 0 && p.adec_serial == p.serial && p.clock.serial() != p.adec_serial &&
             std::isfinite(p.audio_drop_until)) {
             // 音声のみで末尾を越えてシークすると全フレームが捨てられ時計が古いまま残るので、シーク先に合わせる
@@ -1217,7 +1255,7 @@ double display_pos(Player& p) {
     }
     double last_target = p.drop_until;
     if (std::isfinite(last_target) && p.clock.serial() != p.serial) return last_target;
-    return p.clock.get();
+    return media_clock(p);
 }
 
 struct Drag {
@@ -2307,7 +2345,8 @@ SaveResult save_png(AVFrame* src, const std::filesystem::path& dir, const std::s
 }
 
 std::string format_time(double sec) {
-    int s = (int)std::max(0.0, sec);
+    // 開始時刻を引いた誤差で 5.9999… になった値を、5 秒と表示しないようにわずかに足す
+    int s = (int)std::max(0.0, sec + 1e-6);
     char buf[32];
     if (s >= 3600) std::snprintf(buf, sizeof(buf), "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60);
     else std::snprintf(buf, sizeof(buf), "%02d:%02d", s / 60, s % 60);
@@ -2693,7 +2732,7 @@ int main(int argc, char** argv) {
                     --step_pending;
                     stepped_forward = true;
                 }
-                double now = p.clock.get();
+                double now = media_clock(p);
                 double diff = f.pts - now;
                 if (diff > 0.002) {
                     wait_ms = std::clamp((int)(diff * 1000), 1, 10);
