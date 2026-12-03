@@ -525,9 +525,65 @@ void seek_relative(Player& p, double incr) {
     request_seek(p, base + incr);
 }
 
+// target 以前のキーフレームへシークする。MPEG-TS のようにキーフレームの索引が無い形式は時刻で二分探索するため、
+// 目標より後のキーフレームに着地することがある（そのままだと目標の手前を出せず、コマ戻しが先へ進んでしまう）。
+// その場合は手前へずらして探し直す。確認のために読んだパケットは keep に入れて返す
+bool seek_before(Player& p, double target, AVPacket* pkt, std::vector<AVPacket*>& keep) {
+    constexpr int kMaxRetry = 8;
+    const double tb = p.vidx >= 0 ? av_q2d(p.vst->time_base) : 0.0;
+    double pos = target;
+    double back = 1.0;
+    for (int attempt = 0;; ++attempt) {
+        int r = av_seek_frame(p.fmt, -1, (int64_t)(pos * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
+        if (r < 0) {
+            std::fprintf(stderr, "シークに失敗しました: %s\n", av_err(r).c_str());
+            return false;
+        }
+        // 開始時刻より手前を指定すればファイルの先頭に着地する。そこまで戻した、または探し直しすぎた場合はそれ以上戻らない。
+        // 開始時刻ちょうどを指定すると、二分探索が先頭のキーフレームのわずかに後へ着地することがあるため、手前を指定する
+        if (p.vidx < 0 || attempt == kMaxRetry || pos < p.start_sec) return true;
+
+        bool late = false;
+        bool found_key = false;
+        while (!p.quit) {
+            r = av_read_frame(p.fmt, pkt);
+            if (r < 0) {
+                // 終端までキーフレームが無ければ、最後のキーフレームより後（GOP の途中）に着地していて何も出せない
+                late = !found_key;
+                break;
+            }
+            const bool key = pkt->stream_index == p.vidx && (pkt->flags & AV_PKT_FLAG_KEY);
+            if (key) {
+                found_key = true;
+                int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+                late = ts != AV_NOPTS_VALUE && ts * tb > target + p.frame_dur * 0.5;
+            }
+            if (late) {
+                av_packet_unref(pkt);
+                break;
+            }
+            AVPacket* owned = av_packet_alloc();
+            if (!owned) {
+                av_packet_unref(pkt);
+                break;
+            }
+            av_packet_move_ref(owned, pkt);
+            keep.push_back(owned);
+            if (key) break;
+        }
+        if (p.quit) return false;
+        if (!late) return true;
+        for (AVPacket*& k : keep) av_packet_free(&k);
+        keep.clear();
+        pos -= back;
+        back *= 2;
+    }
+}
+
 void demux_thread(Player& p) {
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) return;
+    std::vector<AVPacket*> keep;
     bool eof = false;
     while (!p.quit) {
         double target = NAN;
@@ -541,17 +597,26 @@ void demux_thread(Player& p) {
         if (!std::isnan(target)) {
             // 目標以前のキーフレームへ戻り、そこから目標までのフレームはデコーダ側で捨てる。
             // キーフレーム単位で止めると、キーフレーム間隔の長い動画で狙った位置に行けない
-            int r = av_seek_frame(p.fmt, -1, (int64_t)(target * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
-            if (r < 0) {
-                std::fprintf(stderr, "シークに失敗しました: %s\n", av_err(r).c_str());
-            } else {
+            if (seek_before(p, target, pkt, keep)) {
                 // serial より先に書く。新しい serial を見たスレッドが必ずこの値を読めるようにするため
                 p.drop_until = target;
                 ++p.serial;
                 p.vq.flush();
                 p.aq.flush();
                 eof = false;
+                for (AVPacket* k : keep) {
+                    if (k->stream_index == p.vidx) {
+                        p.vq.push(k, p.serial);
+                    } else if (k->stream_index == p.aidx && p.audio_on) {
+                        p.aq.push(k, p.serial);
+                    } else {
+                        av_packet_free(&k);
+                    }
+                }
+            } else {
+                for (AVPacket*& k : keep) av_packet_free(&k);
             }
+            keep.clear();
         }
 
         bool video_full = p.vidx < 0 || p.vq.size() >= kMinPackets;
