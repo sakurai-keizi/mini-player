@@ -546,6 +546,24 @@ double media_clock(Player& p) {
     return std::isfinite(end) ? std::min(now, end) : now;
 }
 
+// 映像・音声とも今の serial で末尾まで出し切り、時計が末尾に届いたか
+bool reached_end(Player& p) {
+    const int serial = p.serial;
+    const bool clock_current = p.clock.serial() == serial;
+    const double now = p.clock.get();
+    std::lock_guard<std::mutex> lk(p.end_m);
+    const bool has_video = p.vidx >= 0, has_audio = p.audio_on;
+    if (!has_video && !has_audio) return false;
+    if (has_video && p.video_end_serial != serial) return false;
+    if (has_audio && p.audio_end_serial != serial) return false;
+    double end = -INFINITY;
+    if (has_video && std::isfinite(p.video_end)) end = std::max(end, p.video_end);
+    if (has_audio && std::isfinite(p.audio_end)) end = std::max(end, p.audio_end);
+    // 末尾ちょうどへシークした場合など、1 つも出力せずに終わると時計が合わせ直されないので、それも末尾とみなす
+    if (!std::isfinite(end)) return true;
+    return clock_current && now >= end;
+}
+
 void seek_relative(Player& p, double incr) {
     double base = NAN;
     {
@@ -2692,6 +2710,7 @@ int main(int argc, char** argv) {
     std::string last_title;
     int step_pending = 0;          // 一時停止中に → で要求された、まだ出していないコマ送りの数
     bool stepped_forward = false;  // 一時停止中に映像だけ進めたか（音声とずれている）
+    int rewound_serial = -1;       // 末尾で先頭へ戻したときの serial（シークが処理されるまで繰り返さないため）
     std::string status;            // タイトルに一時的に出す通知
     double status_until = 0.0;
     std::vector<std::future<SaveResult>> saving;
@@ -2761,6 +2780,13 @@ int main(int argc, char** argv) {
     auto set_paused = [&](bool on) {
         // コマ送りで映像だけ進めていたら、その位置へシークして音声を合わせ直してから再開する
         if (!on && stepped_forward && p.vidx >= 0 && !std::isnan(v.shown_pts)) request_seek(p, v.shown_pts);
+        // 一時停止中に末尾へシークしてから再開した場合も、何も再生されずに止まらないよう先頭から再生する。
+        // 音声だけのファイルは一時停止中に時計が進まず reached_end で判定できないので、位置でも判定する
+        const bool at_end = reached_end(p) || (p.duration > 0 && display_pos(p) >= p.start_sec + p.duration - 1e-3);
+        if (!on && at_end) {
+            rewound_serial = p.serial;
+            request_seek(p, p.start_sec);
+        }
         stepped_forward = false;
         step_pending = 0;
         paused = on;
@@ -2814,6 +2840,20 @@ int main(int argc, char** argv) {
                 }
                 p.fq.pop();
                 break;
+            }
+        }
+
+        // 最後まで再生したら、先頭に戻して一時停止する
+        if (!paused && !drag.active && rewound_serial != p.serial && reached_end(p)) {
+            bool seeking = false;
+            {
+                std::lock_guard<std::mutex> lk(p.seek_m);
+                seeking = p.seek_pending;
+            }
+            if (!seeking) {
+                rewound_serial = p.serial;
+                set_paused(true);
+                request_seek(p, p.start_sec);
             }
         }
 
